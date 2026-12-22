@@ -23,7 +23,9 @@ if not api_key:
     )
 
 client = OpenAI(
-    api_key=api_key
+    api_key=api_key,
+    timeout=90.0,
+    max_retries=1
 )
 
 
@@ -323,10 +325,22 @@ def generate_deterministic_ranking_insight(user_question, query_results):
     title_direction = "top" if ranking["direction"] == "highest" else "bottom"
     count = ranking.get("count") or len(query_results)
 
+    # StoreKey identifies the store record, but it is not a
+    # business-friendly entity label. When the user asks about a
+    # store, present it as a physical store and include its location.
+    is_physical_store_ranking = (
+        entity_column == "StoreKey"
+        and re.search(r"\bstores?\b", lowered_question) is not None
+    )
+
     # Use natural English pluralization for entity labels.
     # Keep singular wording for one result so existing ranking grammar
     # remains unchanged.
-    entity_label = entity_column.lower()
+    entity_label = (
+        "physical store"
+        if is_physical_store_ranking
+        else entity_column.lower()
+    )
     if count == 1:
         entity_label_display = entity_label
         verb = "is"
@@ -337,6 +351,7 @@ def generate_deterministic_ranking_insight(user_question, query_results):
             "product name": "product names",
             "customer name": "customer names",
             "store": "stores",
+            "physical store": "physical stores",
             "channel": "channels",
             "storekey": "storekeys",
             "subcategory": "subcategories",
@@ -382,6 +397,35 @@ def generate_deterministic_ranking_insight(user_question, query_results):
 
     for row in query_results:
         entity = row.get(entity_column)
+
+        if is_physical_store_ranking:
+            # StoreKey 0 is the Online aggregate, not a physical store.
+            # Do not mislabel it as a physical location if it slips
+            # through from an unfiltered or older query.
+            try:
+                is_online_aggregate = int(entity) == 0
+            except (TypeError, ValueError, OverflowError):
+                is_online_aggregate = str(entity).strip() in {"0", "0.0"}
+
+            if is_online_aggregate:
+                return (
+                    "The query returned the Online aggregate "
+                    "(StoreKey = 0), not a physical store."
+                )
+
+            location_parts = []
+            for column in ("Store State", "Store Country"):
+                value = row.get(column)
+                if value is not None and str(value).strip():
+                    location_parts.append(str(value).strip())
+
+            location = ", ".join(location_parts)
+            entity = (
+                f"Store #{entity} ({location})"
+                if location
+                else f"Store #{entity}"
+            )
+
         metric_value = row.get(metric_column)
         formatted_value = format_metric(metric_value)
 
@@ -412,13 +456,14 @@ def generate_deterministic_ranking_insight(user_question, query_results):
         abs(value - numeric_values[0]) < 1e-9
         for value in numeric_values[1:]
     ):
-        tie_entity_label = entity_column.lower()
+        tie_entity_label = entity_label
         tie_plural_map = {
             "country": "countries",
             "category": "categories",
             "product name": "product names",
             "customer name": "customer names",
             "store": "stores",
+            "physical store": "physical stores",
             "channel": "channels",
             "storekey": "storekeys",
             "subcategory": "subcategories",

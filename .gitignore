@@ -1,5 +1,7 @@
-# Environment variables and secrets
+﻿# Environment variables and secrets
 .env
+.env.*
+!.env.example
 
 # Python cache
 __pycache__/
@@ -27,3 +29,7 @@ Thumbs.db
 insight_generator_anthropic_backup.py
 sql_generator_anthropic_backup.py
 test_anthropic.py
+
+# Local experiments and debugging scripts
+anthropic_api_experiment.py
+check_physical_store.py

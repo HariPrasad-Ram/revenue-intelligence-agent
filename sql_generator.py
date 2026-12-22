@@ -2,7 +2,13 @@ import os
 import re
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import (
+    OpenAI,
+    APITimeoutError,
+    APIConnectionError,
+    RateLimitError,
+    APIStatusError
+)
 
 import schema_context
 
@@ -23,8 +29,14 @@ if not API_KEY:
         "OPENAI_API_KEY is not set. Please check your .env file."
     )
 
+# ---------------------------------------------------------
+# OpenAI client with timeout and retry controls
+# ---------------------------------------------------------
+
 client = OpenAI(
-    api_key=API_KEY
+    api_key=API_KEY,
+    timeout=90.0,
+    max_retries=1
 )
 
 
@@ -963,13 +975,27 @@ def build_units_per_order_ranking_query(user_question):
 
     for pattern, dimension_column, view_name in dimension_rules:
         if re.search(pattern, question):
+            is_store_ranking = view_name == "vw_store_performance"
+
+            store_location_columns = (
+                "    `Store Country`,\n    `Store State`,\n"
+                if is_store_ranking
+                else ""
+            )
+
+            store_filter = (
+                "\nWHERE StoreKey <> 0"
+                if is_store_ranking
+                else ""
+            )
+
             return f"""
 SELECT
     {dimension_column},
-    Quantity_Sold,
+{store_location_columns}    Quantity_Sold,
     Orders,
     (Quantity_Sold / NULLIF(Orders, 0)) AS Units_Per_Order
-FROM {view_name}
+FROM {view_name}{store_filter}
 ORDER BY Units_Per_Order {direction}
 LIMIT {limit};
 """.strip()
@@ -1042,13 +1068,27 @@ def build_revenue_per_order_ranking_query(user_question):
 
     for pattern, dimension_column, view_name in dimension_rules:
         if re.search(pattern, question):
+            is_store_ranking = view_name == "vw_store_performance"
+
+            store_location_columns = (
+                "    `Store Country`,\n    `Store State`,\n"
+                if is_store_ranking
+                else ""
+            )
+
+            store_filter = (
+                "\nWHERE StoreKey <> 0"
+                if is_store_ranking
+                else ""
+            )
+
             return f"""
 SELECT
     {dimension_column},
-    Revenue,
+{store_location_columns}    Revenue,
     Orders,
     (Revenue / NULLIF(Orders, 0)) AS Revenue_Per_Order
-FROM {view_name}
+FROM {view_name}{store_filter}
 ORDER BY Revenue_Per_Order {direction}
 LIMIT {limit};
 """.strip()
@@ -1475,23 +1515,40 @@ REFUSAL: <brief reason>
 Nothing else.
 """
 
-        # -----------------------------------------------------
+    # -----------------------------------------------------
     # Call OpenAI
     # -----------------------------------------------------
-
     try:
-
         response = client.responses.create(
             model=MODEL,
             input=prompt
         )
 
-    except Exception as error:
-
+    except APITimeoutError as error:
         raise RuntimeError(
-            f"OpenAI API request failed: {error}"
+            "OpenAI API request timed out. "
+            "The configured timeout is 90 seconds per attempt."
         ) from error
 
+    except APIConnectionError as error:
+        raise RuntimeError(
+            "OpenAI API connection failed. Check network connectivity."
+        ) from error
+
+    except RateLimitError as error:
+        raise RuntimeError(
+            "OpenAI API rate limit or quota error. Check API usage and billing."
+        ) from error
+
+    except APIStatusError as error:
+        raise RuntimeError(
+            f"OpenAI API returned HTTP status {error.status_code}."
+        ) from error
+
+    except Exception as error:
+        raise RuntimeError(
+            f"OpenAI API request failed ({type(error).__name__})."
+        ) from error
     # -----------------------------------------------------
     # Extract generated text
     # -----------------------------------------------------

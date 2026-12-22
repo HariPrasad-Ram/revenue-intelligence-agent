@@ -1,8 +1,31 @@
 
 import re
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ErrorLevel, ParseError
 
-# These are the only database views our AI agent is allowed to query.
+
+# =========================================================
+# REVENUE INTELLIGENCE AGENT
+# SQL SECURITY VALIDATOR
+# =========================================================
+#
+# Uses SQLGlot to parse MySQL SQL into an AST.
+#
+# IMPORTANT:
+# Parsing is not a security guarantee.
+# This validator applies explicit structural restrictions.
+# MySQL account privileges remain a separate security layer.
+# =========================================================
+
+
+# =========================================================
+# 1. DATABASE ALLOWLIST
+# =========================================================
+
+ALLOWED_SCHEMA = "revenue_intelligence"
+
 ALLOWED_VIEWS = {
     "vw_category_performance",
     "vw_channel_performance",
@@ -18,8 +41,10 @@ ALLOWED_VIEWS = {
 }
 
 
-# SQL commands / operations that must never be executed
-# by our AI agent.
+# =========================================================
+# 2. FORBIDDEN SQL COMMANDS
+# =========================================================
+
 FORBIDDEN_KEYWORDS = {
     "INSERT",
     "UPDATE",
@@ -34,511 +59,721 @@ FORBIDDEN_KEYWORDS = {
 }
 
 
-def strip_sql_comments(sql):
+# =========================================================
+# 3. DANGEROUS MYSQL FUNCTIONS
+# =========================================================
+
+FORBIDDEN_FUNCTIONS = {
+    "SLEEP",
+    "BENCHMARK",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "IS_FREE_LOCK",
+    "IS_USED_LOCK",
+    "LOAD_FILE",
+    "LAST_INSERT_ID",
+    "MASTER_POS_WAIT",
+    "WAIT_FOR_EXECUTED_GTID_SET",
+    "GTID_SUBSET",
+    "GTID_SUBTRACT",
+    "SERVICE_GET_READ_LOCKS",
+    "SERVICE_GET_WRITE_LOCKS",
+    "SERVICE_RELEASE_READ_LOCKS",
+    "SERVICE_RELEASE_WRITE_LOCKS",
+}
+
+
+# =========================================================
+# 4. ALLOWED UNRECOGNIZED / ANONYMOUS FUNCTIONS
+# =========================================================
+#
+# SQLGlot recognizes many MySQL functions as dedicated AST
+# nodes. Those are checked against FORBIDDEN_FUNCTIONS.
+#
+# Functions represented as Anonymous nodes must be explicitly
+# approved here. Unknown user-defined functions are rejected.
+#
+# Extend this allowlist only after reviewing a real use case.
+# =========================================================
+
+SAFE_ANONYMOUS_FUNCTIONS = {
+    "DATE_FORMAT",
+    "DATEDIFF",
+    "TIMESTAMPDIFF",
+    "IFNULL",
+    "COALESCE",
+    "NULLIF",
+    "CONCAT",
+    "CONCAT_WS",
+    "LOWER",
+    "UPPER",
+    "TRIM",
+    "LTRIM",
+    "RTRIM",
+    "SUBSTRING",
+    "SUBSTR",
+    "LEFT",
+    "RIGHT",
+    "LENGTH",
+    "CHAR_LENGTH",
+    "REPLACE",
+    "LOCATE",
+    "INSTR",
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "FLOOR",
+    "MOD",
+    "POWER",
+    "SQRT",
+    "GREATEST",
+    "LEAST",
+    "DAYNAME",
+    "MONTHNAME",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "WEEK",
+    "QUARTER",
+    "TO_DAYS",
+    "FROM_DAYS",
+    "STR_TO_DATE",
+    "DATE_ADD",
+    "DATE_SUB",
+    "ADDDATE",
+    "SUBDATE",
+    "MAKEDATE",
+    "MAKETIME",
+    "SEC_TO_TIME",
+    "TIME_TO_SEC",
+    "JSON_EXTRACT",
+    "JSON_UNQUOTE",
+    "JSON_LENGTH",
+    "REGEXP_REPLACE",
+    "REGEXP_LIKE",
+    "FIND_IN_SET",
+    "FIELD",
+    "FORMAT",
+    "GROUP_CONCAT",
+}
+
+
+# =========================================================
+# 5. INPUT LIMITS
+# =========================================================
+
+MAX_SQL_LENGTH = 50_000
+MAX_AST_NODES = 5_000
+
+
+# =========================================================
+# 6. MARKDOWN FENCE NORMALIZATION
+# =========================================================
+
+def remove_markdown_fences(sql):
     """
-    Remove SQL comments while preserving text inside quoted strings.
+    Remove optional Markdown SQL code fences.
 
-    Handles:
-        -- single-line comments
-        # single-line comments
-        /* multi-line comments */
+    Supports:
+        ```sql
+        SELECT ...
+        ```
 
-    Quoted strings such as:
-        'test -- value'
-        'hello /* world */'
-    are preserved.
+        ```mysql
+        SELECT ...
+        ```
     """
 
-    result = []
+    sql = sql.strip()
+
+    if not sql.startswith("```"):
+        return sql
+
+    lines = sql.splitlines()
+
+    if lines:
+        first_line = lines[0].strip().lower()
+
+        if first_line in {
+            "```",
+            "```sql",
+            "```mysql",
+        }:
+            lines = lines[1:]
+
+    if lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+
+    return "\n".join(lines).strip()
+
+
+# =========================================================
+# 7. MYSQL EXECUTABLE COMMENT DETECTION
+# =========================================================
+
+def contains_mysql_special_comments(sql):
+    """
+    Detect MySQL executable comments and optimizer hints.
+
+    Rejected formats:
+        /*! ... */
+        /*+ ... */
+
+    Markers inside quoted strings or identifiers are ignored.
+
+    Ordinary comments are left for SQLGlot to parse.
+    """
 
     i = 0
     length = len(sql)
-
-    in_single_quote = False
-    in_double_quote = False
-    in_backtick = False
+    quote = None
 
     while i < length:
 
         char = sql[i]
 
         # -------------------------------------------------
-        # Handle single-quoted strings
+        # Inside a quoted string or identifier
         # -------------------------------------------------
-        if in_single_quote:
 
-            result.append(char)
+        if quote is not None:
 
-            # Handle escaped single quote using backslash
-            if char == "\\" and i + 1 < length:
-
-                result.append(sql[i + 1])
+            if char == "\\" and quote != "`":
                 i += 2
                 continue
 
-            # Handle closing single quote
-            if char == "'":
+            if char == quote:
 
-                # SQL escaped quote: ''
-                if i + 1 < length and sql[i + 1] == "'":
-
-                    result.append(sql[i + 1])
+                # Doubled quote escape
+                if i + 1 < length and sql[i + 1] == quote:
                     i += 2
                     continue
 
-                in_single_quote = False
+                quote = None
 
             i += 1
             continue
 
-
         # -------------------------------------------------
-        # Handle double-quoted strings
+        # Start quoted content
         # -------------------------------------------------
-        if in_double_quote:
 
-            result.append(char)
-
-            if char == "\\" and i + 1 < length:
-
-                result.append(sql[i + 1])
-                i += 2
-                continue
-
-            if char == '"':
-
-                # SQL escaped quote: ""
-                if i + 1 < length and sql[i + 1] == '"':
-
-                    result.append(sql[i + 1])
-                    i += 2
-                    continue
-
-                in_double_quote = False
-
+        if char in ("'", '"', "`"):
+            quote = char
             i += 1
             continue
 
+        # -------------------------------------------------
+        # MySQL executable comments / optimizer hints
+        # -------------------------------------------------
+
+        if sql.startswith("/*!", i) or sql.startswith("/*+", i):
+            return True
 
         # -------------------------------------------------
-        # Handle backtick identifiers
+        # Ordinary block comments
         # -------------------------------------------------
-        if in_backtick:
 
-            result.append(char)
+        if sql.startswith("/*", i):
 
-            if char == "`":
+            end = sql.find("*/", i + 2)
 
-                # MySQL escaped backtick: ``
-                if i + 1 < length and sql[i + 1] == "`":
+            if end == -1:
+                return False
 
-                    result.append(sql[i + 1])
-                    i += 2
-                    continue
-
-                in_backtick = False
-
-            i += 1
+            i = end + 2
             continue
 
-
         # -------------------------------------------------
-        # Start quoted string / identifier
+        # MySQL # single-line comments
         # -------------------------------------------------
-        if char == "'":
 
-            in_single_quote = True
-            result.append(char)
-            i += 1
-            continue
-
-
-        if char == '"':
-
-            in_double_quote = True
-            result.append(char)
-            i += 1
-            continue
-
-
-        if char == "`":
-
-            in_backtick = True
-            result.append(char)
-            i += 1
-            continue
-
-
-        # -------------------------------------------------
-        # Single-line comment: --
-        # -------------------------------------------------
-        if char == "-" and i + 1 < length and sql[i + 1] == "-":
-
-            i += 2
-
-            while i < length and sql[i] not in ("\n", "\r"):
-
-                i += 1
-
-            result.append(" ")
-            continue
-
-
-        # -------------------------------------------------
-        # Single-line comment: #
-        # -------------------------------------------------
         if char == "#":
 
-            i += 1
+            while i < length and sql[i] not in ("\n", "\r"):
+                i += 1
+
+            continue
+
+        # -------------------------------------------------
+        # MySQL -- comments require whitespace/control after --
+        # -------------------------------------------------
+
+        if (
+            sql.startswith("--", i)
+            and (
+                i + 2 >= length
+                or sql[i + 2].isspace()
+                or ord(sql[i + 2]) < 32
+            )
+        ):
 
             while i < length and sql[i] not in ("\n", "\r"):
-
                 i += 1
 
-            result.append(" ")
             continue
 
-
-        # -------------------------------------------------
-        # Multi-line comment: /* ... */
-        # -------------------------------------------------
-        if char == "/" and i + 1 < length and sql[i + 1] == "*":
-
-            i += 2
-
-            while i + 1 < length:
-
-                if sql[i] == "*" and sql[i + 1] == "/":
-
-                    i += 2
-                    break
-
-                i += 1
-
-            result.append(" ")
-            continue
-
-
-        # -------------------------------------------------
-        # Normal character
-        # -------------------------------------------------
-        result.append(char)
         i += 1
 
+    return False
 
-    return "".join(result)
 
+# =========================================================
+# 8. FUNCTION NAME EXTRACTION
+# =========================================================
 
-def validate_sql(sql):
+def get_function_name(function):
     """
-    Validate AI-generated SQL before it is sent to MySQL.
-
-    Returns:
-        (True, "SQL is valid.") when the query passes validation.
-
-        (False, "reason") when the query is rejected.
+    Return a normalized SQL function name from an AST node.
     """
 
-    # ---------------------------------------------------------
-    # 1. Check that SQL was actually provided
-    # ---------------------------------------------------------
+    if isinstance(function, exp.Anonymous):
+        return function.name.upper()
 
-    if not sql or not sql.strip():
-        return False, "SQL query is empty."
+    try:
+        return function.sql_name().upper()
 
-
-    # ---------------------------------------------------------
-    # 2. Remove leading/trailing whitespace
-    # ---------------------------------------------------------
-
-    sql = sql.strip()
+    except Exception:
+        return function.__class__.__name__.upper()
 
 
-    # ---------------------------------------------------------
-    # 3. Remove Markdown code fences
-    # ---------------------------------------------------------
+# =========================================================
+# 9. CTE ALIAS EXTRACTION
+# =========================================================
 
-    if sql.lower().startswith("```sql"):
+def get_cte_aliases(tree):
+    """
+    Extract CTE names so that references to CTEs are not
+    incorrectly treated as physical database tables.
+    """
 
-        sql = sql[6:]
+    aliases = set()
 
-    elif sql.startswith("```"):
+    for cte in tree.find_all(exp.CTE):
 
-        sql = sql[3:]
+        alias = cte.alias_or_name
 
+        if alias:
+            aliases.add(alias.casefold())
 
-    if sql.endswith("```"):
-
-        sql = sql[:-3]
-
-
-    sql = sql.strip()
-
-
-    # ---------------------------------------------------------
-    # 4. Remove SQL comments before security checks
-    # ---------------------------------------------------------
-
-    # This prevents comment-based bypasses such as:
-    #
-    # INTO/**/OUTFILE
-    #
-    # or:
-    #
-    # SE/**/LECT
-    #
-    # while preserving content inside quoted strings.
-
-    sql_without_comments = strip_sql_comments(sql).strip()
+    return aliases
 
 
-    # ---------------------------------------------------------
-    # 5. Only SELECT queries are allowed
-    # ---------------------------------------------------------
+# =========================================================
+# 10. TABLE / VIEW VALIDATION
+# =========================================================
 
-    if not re.match(
-        r"^\s*SELECT\b",
-        sql_without_comments,
-        re.IGNORECASE
-    ):
-        return False, "Only SELECT queries are allowed."
+def validate_table_references(tree):
+    """
+    Validate every table reference in the SQL AST.
 
+    Allowed:
+        approved_view
+        revenue_intelligence.approved_view
+        CTE aliases
 
-    # ---------------------------------------------------------
-    # 6. Prevent multiple SQL statements
-    # ---------------------------------------------------------
+    Rejected:
+        base tables
+        unknown views
+        other schemas
+        catalogs
+        table-valued functions
+    """
 
-    statements = [
-        statement.strip()
-        for statement in sql_without_comments.split(";")
-        if statement.strip()
-    ]
+    cte_aliases = get_cte_aliases(tree)
 
-    if len(statements) > 1:
-        return False, "Multiple SQL statements are not allowed."
+    approved_view_found = False
 
+    for table in tree.find_all(exp.Table):
 
-    # ---------------------------------------------------------
-    # 7. Check for forbidden SQL commands
-    # ---------------------------------------------------------
+        # Table references must be normal identifiers.
+        # This rejects table-valued functions and unusual
+        # table expressions that are not explicitly supported.
 
-    sql_upper = sql_without_comments.upper()
+        if not isinstance(table.this, exp.Identifier):
 
-    for keyword in FORBIDDEN_KEYWORDS:
+            return False, (
+                "Table-valued functions or unsupported "
+                "table expressions are not allowed."
+            )
 
-        pattern = rf"\b{keyword}\b"
+        table_name = table.name
+        database_name = table.db
+        catalog_name = table.catalog
 
-        if re.search(
-            pattern,
-            sql_upper
+        if not table_name:
+            return False, "Invalid table reference."
+
+        table_normalized = table_name.casefold()
+
+        database_normalized = (
+            database_name.casefold()
+            if database_name
+            else ""
+        )
+
+        catalog_normalized = (
+            catalog_name.casefold()
+            if catalog_name
+            else ""
+        )
+
+        # -------------------------------------------------
+        # CTE references are allowed only without a schema
+        # or catalog qualification.
+        # Their underlying source tables are checked
+        # independently below.
+        # -------------------------------------------------
+
+        if (
+            table_normalized in cte_aliases
+            and not database_normalized
+            and not catalog_normalized
+        ):
+            continue
+
+        # -------------------------------------------------
+        # Reject catalog-qualified objects
+        # -------------------------------------------------
+
+        if catalog_normalized:
+            return False, (
+                "Catalog-qualified table references are not allowed."
+            )
+
+        # -------------------------------------------------
+        # Only the approved database schema is permitted
+        # -------------------------------------------------
+
+        if (
+            database_normalized
+            and database_normalized != ALLOWED_SCHEMA.casefold()
         ):
             return False, (
-                f"Forbidden SQL command detected: {keyword}"
+                f"Unauthorized database schema: {database_name}"
             )
 
+        # -------------------------------------------------
+        # Exact view allowlist
+        # -------------------------------------------------
 
-    # ---------------------------------------------------------
-    # 8. Block SELECT operations that can write data/files
-    # ---------------------------------------------------------
+        if table_normalized not in {
+            view.casefold() for view in ALLOWED_VIEWS
+        }:
 
-    # MySQL:
-    #
-    # SELECT ... INTO OUTFILE
-    # SELECT ... INTO DUMPFILE
-    #
-    # are not acceptable for a read-only analytics agent.
-
-    if re.search(
-        r"\bINTO\s+OUTFILE\b",
-        sql_without_comments,
-        re.IGNORECASE
-    ):
-        return False, (
-            "SELECT INTO OUTFILE is not allowed."
-        )
-
-
-    if re.search(
-        r"\bINTO\s+DUMPFILE\b",
-        sql_without_comments,
-        re.IGNORECASE
-    ):
-        return False, (
-            "SELECT INTO DUMPFILE is not allowed."
-        )
-
-
-    # ---------------------------------------------------------
-    # 9. Block SELECT FOR UPDATE
-    # ---------------------------------------------------------
-
-    if re.search(
-        r"\bFOR\s+UPDATE\b",
-        sql_without_comments,
-        re.IGNORECASE
-    ):
-        return False, (
-            "SELECT FOR UPDATE is not allowed."
-        )
-
-
-    # ---------------------------------------------------------
-    # 10. Check that only approved views are referenced
-    # ---------------------------------------------------------
-
-    view_pattern = (
-        r"\b(?:FROM|JOIN)\s+`?"
-        r"([A-Za-z0-9_]+)"
-        r"`?"
-    )
-
-    referenced_views = re.findall(
-        view_pattern,
-        sql_without_comments,
-        re.IGNORECASE
-    )
-
-
-    for view in referenced_views:
-
-        if view not in ALLOWED_VIEWS:
             return False, (
-                f"Unauthorized table or view detected: {view}"
+                f"Unauthorized table or view detected: {table_name}"
             )
 
+        approved_view_found = True
 
-    # ---------------------------------------------------------
-    # 11. Require at least one approved view
-    # ---------------------------------------------------------
+    if not approved_view_found:
 
-    if not referenced_views:
         return False, (
             "No approved database view was referenced."
         )
 
+    return True, "Approved table references."
 
-    # ---------------------------------------------------------
-    # 12. If everything passes, SQL is considered valid
-    # ---------------------------------------------------------
+
+# =========================================================
+# 11. AST SECURITY VALIDATION
+# =========================================================
+
+def validate_ast_security(tree):
+    """
+    Inspect the parsed SQL abstract syntax tree for
+    unsafe operations.
+    """
+
+    # -----------------------------------------------------
+    # Only SELECT-family query roots are allowed.
+    #
+    # This permits SELECT and set operations such as UNION,
+    # while rejecting INSERT, UPDATE, DELETE, DDL, commands,
+    # and other non-query statements.
+    # -----------------------------------------------------
+
+    if not isinstance(tree, exp.Query):
+
+        return False, (
+            "Only SELECT queries and approved SELECT set "
+            "operations are allowed."
+        )
+
+    # -----------------------------------------------------
+    # Reject MySQL locking reads.
+    # Covers FOR UPDATE and FOR SHARE.
+    # -----------------------------------------------------
+
+    for node in tree.walk():
+
+        if isinstance(node, exp.Lock):
+
+            return False, (
+                "SELECT locking reads are not allowed."
+            )
+
+    # -----------------------------------------------------
+    # Reject session variables and parameter references.
+    #
+    # This intentionally rejects both reads and assignments
+    # involving MySQL user/system variables and placeholders.
+    # -----------------------------------------------------
+
+    for node in tree.walk():
+
+        if isinstance(node, exp.Parameter):
+
+            return False, (
+                "Session variables and SQL parameters "
+                "are not allowed."
+            )
+
+        # PropertyEQ represents MySQL := assignment syntax.
+        if isinstance(node, exp.PropertyEQ):
+
+            return False, (
+                "SQL variable or property assignments are not allowed."
+            )
+
+    # -----------------------------------------------------
+    # Reject SELECT INTO and similar operations.
+    # -----------------------------------------------------
+
+    for node in tree.walk():
+
+        if node.__class__.__name__ == "Into":
+
+            return False, (
+                "SELECT INTO operations are not allowed."
+            )
+
+    # -----------------------------------------------------
+    # Inspect every function node.
+    # -----------------------------------------------------
+
+    for function in tree.find_all(exp.Func):
+
+        function_name = get_function_name(function)
+
+        # Explicit high-risk function denylist
+        if function_name in FORBIDDEN_FUNCTIONS:
+
+            return False, (
+                f"Forbidden SQL function detected: {function_name}"
+            )
+
+        # Unknown anonymous functions are not trusted.
+        # This reduces exposure to unreviewed UDFs.
+        if isinstance(function, exp.Anonymous):
+
+            if function_name not in SAFE_ANONYMOUS_FUNCTIONS:
+
+                return False, (
+                    f"Unapproved SQL function detected: {function_name}"
+                )
+
+    # -----------------------------------------------------
+    # Validate all table references.
+    # -----------------------------------------------------
+
+    return validate_table_references(tree)
+
+
+# =========================================================
+# 12. MAIN SQL VALIDATOR
+# =========================================================
+
+def validate_sql(sql):
+    """
+    Validate AI-generated SQL before database execution.
+
+    Returns:
+        (True, "SQL is valid.") when the query passes.
+
+        (False, reason) when the query is rejected.
+
+    The validator is designed for read-only analytics SQL
+    against approved MySQL views in one database schema.
+    """
+
+    # -----------------------------------------------------
+    # 1. Validate input type
+    # -----------------------------------------------------
+
+    if not isinstance(sql, str):
+
+        return False, "SQL query must be a string."
+
+    # -----------------------------------------------------
+    # 2. Empty input
+    # -----------------------------------------------------
+
+    if not sql.strip():
+
+        return False, "SQL query is empty."
+
+    # -----------------------------------------------------
+    # 3. Input length limit
+    # -----------------------------------------------------
+
+    if len(sql) > MAX_SQL_LENGTH:
+
+        return False, (
+            f"SQL query exceeds maximum length of "
+            f"{MAX_SQL_LENGTH} characters."
+        )
+
+    # -----------------------------------------------------
+    # 4. Normalize optional Markdown code fences
+    # -----------------------------------------------------
+
+    sql = remove_markdown_fences(sql)
+
+    if not sql:
+        return False, "SQL query is empty."
+
+    # -----------------------------------------------------
+    # 5. Reject MySQL executable comments and hints
+    # -----------------------------------------------------
+
+    if contains_mysql_special_comments(sql):
+
+        return False, (
+            "MySQL executable comments and optimizer hints "
+            "are not allowed."
+        )
+
+    # -----------------------------------------------------
+    # 6. Parse using the MySQL dialect
+    #
+    # SQLGlot can return multiple parsed statements.
+    # Parser errors are treated as rejection.
+    # -----------------------------------------------------
+
+    try:
+
+        parsed_statements = sqlglot.parse(
+            sql,
+            read="mysql",
+            error_level=ErrorLevel.RAISE,
+            max_nodes=MAX_AST_NODES,
+        )
+
+    except ParseError:
+
+        return False, (
+            "SQL could not be parsed safely as MySQL syntax."
+        )
+
+    except Exception:
+
+        return False, (
+            "Unexpected SQL parsing error."
+        )
+
+    # -----------------------------------------------------
+    # 7. Enforce exactly one non-empty statement
+    # -----------------------------------------------------
+
+    statements = [
+        statement
+        for statement in parsed_statements
+        if statement is not None
+    ]
+
+    if len(statements) != 1:
+
+        return False, (
+            "Multiple SQL statements are not allowed."
+        )
+
+    tree = statements[0]
+
+    # -----------------------------------------------------
+    # 8. Structural and security checks
+    # -----------------------------------------------------
+
+    is_safe, message = validate_ast_security(tree)
+
+    if not is_safe:
+        return False, message
+
+    # -----------------------------------------------------
+    # 9. Passed all validator checks
+    # -----------------------------------------------------
 
     return True, "SQL is valid."
 
 
+# =========================================================
+# 13. MANUAL VALIDATOR SMOKE TESTS
+# =========================================================
+
 if __name__ == "__main__":
 
-    # ---------------------------------------------------------
-    # Test 1: Safe SQL
-    # ---------------------------------------------------------
+    test_cases = [
 
-    safe_sql = """
-    SELECT Country, Revenue
-    FROM vw_country_performance
-    ORDER BY Revenue DESC
-    LIMIT 1;
-    """
+        (
+            "Safe SELECT",
+            """
+            SELECT Country, Revenue
+            FROM vw_country_performance
+            ORDER BY Revenue DESC
+            LIMIT 1;
+            """,
+        ),
 
-    is_valid, message = validate_sql(
-        safe_sql
-    )
+        (
+            "Unauthorized table",
+            """
+            SELECT *
+            FROM customers;
+            """,
+        ),
 
-    print("Test 1 - Safe SQL")
-    print("Valid:", is_valid)
-    print("Message:", message)
-    print()
+        (
+            "Dangerous SLEEP function",
+            """
+            SELECT SLEEP(1)
+            FROM vw_revenue_kpis;
+            """,
+        ),
 
+        (
+            "Session variable assignment",
+            """
+            SELECT @ri_probe := 1
+            FROM vw_revenue_kpis;
+            """,
+        ),
 
-    # ---------------------------------------------------------
-    # Test 2: Dangerous SQL
-    # ---------------------------------------------------------
+        (
+            "Comma-separated unauthorized table",
+            """
+            SELECT *
+            FROM vw_country_performance, customers;
+            """,
+        ),
 
-    dangerous_sql = """
-    DROP TABLE sales;
-    """
+        (
+            "FOR SHARE locking read",
+            """
+            SELECT Country
+            FROM vw_country_performance
+            FOR SHARE;
+            """,
+        ),
+    ]
 
-    is_valid, message = validate_sql(
-        dangerous_sql
-    )
+    print("\n========================================")
+    print("SQL VALIDATOR SMOKE TESTS")
+    print("========================================")
 
-    print("Test 2 - Dangerous SQL")
-    print("Valid:", is_valid)
-    print("Message:", message)
-    print()
+    for name, query in test_cases:
 
+        valid, message = validate_sql(query)
 
-    # ---------------------------------------------------------
-    # Test 3: Unauthorized table
-    # ---------------------------------------------------------
-
-    unauthorized_sql = """
-    SELECT *
-    FROM customers;
-    """
-
-    is_valid, message = validate_sql(
-        unauthorized_sql
-    )
-
-    print("Test 3 - Unauthorized Table")
-    print("Valid:", is_valid)
-    print("Message:", message)
-    print()
-
-
-    # ---------------------------------------------------------
-    # Test 4: SELECT INTO OUTFILE
-    # ---------------------------------------------------------
-
-    outfile_sql = """
-    SELECT *
-    FROM vw_customer_performance
-    INTO OUTFILE 'test.csv';
-    """
-
-    is_valid, message = validate_sql(
-        outfile_sql
-    )
-
-    print("Test 4 - SELECT INTO OUTFILE")
-    print("Valid:", is_valid)
-    print("Message:", message)
-    print()
-
-
-    # ---------------------------------------------------------
-    # Test 5: SELECT INTO DUMPFILE
-    # ---------------------------------------------------------
-
-    dumpfile_sql = """
-    SELECT *
-    FROM vw_customer_performance
-    INTO DUMPFILE 'test.bin';
-    """
-
-    is_valid, message = validate_sql(
-        dumpfile_sql
-    )
-
-    print("Test 5 - SELECT INTO DUMPFILE")
-    print("Valid:", is_valid)
-    print("Message:", message)
-    print()
-
-
-    # ---------------------------------------------------------
-    # Test 6: Comment-bypass attempt
-    # ---------------------------------------------------------
-
-    comment_bypass_sql = """
-    SELECT *
-    FROM vw_customer_performance
-    INTO/**/OUTFILE 'test.csv';
-    """
-
-    is_valid, message = validate_sql(
-        comment_bypass_sql
-    )
-
-    print("Test 6 - Comment Bypass")
-    print("Valid:", is_valid)
-    print("Message:", message)
-
+        print(f"\nTEST: {name}")
+        print("VALID:", valid)
+        print("MESSAGE:", message)

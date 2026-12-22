@@ -2,11 +2,17 @@ import sys
 import subprocess
 
 
+# =========================================================
+# REVENUE INTELLIGENCE AGENT
+# MASTER REGRESSION RUNNER
+# =========================================================
+
 LOCAL_TESTS = [
     "test_regression.py",
     "test_security_regression.py",
     "test_insight_regression.py",
     "test_edge_cases.py",
+    "test_openai_error_handling.py",
 ]
 
 LIVE_TESTS = [
@@ -14,28 +20,49 @@ LIVE_TESTS = [
     "test_grounding_regression.py",
 ]
 
+# Expected test counts based on current test suites.
+EXPECTED_LOCAL_TESTS = 155
+EXPECTED_LIVE_TESTS = 7
+EXPECTED_FULL_TESTS = EXPECTED_LOCAL_TESTS + EXPECTED_LIVE_TESTS
+
+
+# =========================================================
+# RUN INDIVIDUAL TEST FILE
+# =========================================================
 
 def run_test(test_file):
     print("=" * 70)
     print(f"RUNNING: {test_file}")
     print("=" * 70)
 
-    result = subprocess.run(
-        [sys.executable, test_file],
-        capture_output=False
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, test_file],
+            capture_output=False,
+            check=False
+        )
 
-    print()
+        print()
 
-    if result.returncode == 0:
-        print(f"PASS: {test_file}")
-    else:
-        print(f"FAIL: {test_file}")
+        if result.returncode == 0:
+            print(f"PASS: {test_file}")
+        else:
+            print(f"FAIL: {test_file}")
+            print(f"Exit code: {result.returncode}")
 
-    print()
+        print()
+        return result.returncode
 
-    return result.returncode
+    except Exception as error:
+        print(f"ERROR running {test_file}")
+        print(f"{type(error).__name__}: {error}")
+        print()
+        return 1
 
+
+# =========================================================
+# MAIN REGRESSION RUNNER
+# =========================================================
 
 def main():
     run_live = "--live" in sys.argv
@@ -44,6 +71,12 @@ def main():
 
     if run_live:
         tests_to_run.extend(LIVE_TESTS)
+
+    expected_baseline = (
+        EXPECTED_FULL_TESTS
+        if run_live
+        else EXPECTED_LOCAL_TESTS
+    )
 
     print("=" * 70)
     print("REVENUE INTELLIGENCE AGENT")
@@ -59,9 +92,14 @@ def main():
         print("Use --live to include them.")
 
     print(f"Test files to run: {len(tests_to_run)}")
+    print(f"Expected test baseline: {expected_baseline}")
     print()
 
     failed_tests = []
+
+    # -----------------------------------------------------
+    # Execute all selected test files
+    # -----------------------------------------------------
 
     for test_file in tests_to_run:
         return_code = run_test(test_file)
@@ -69,9 +107,16 @@ def main():
         if return_code != 0:
             failed_tests.append(test_file)
 
+    # -----------------------------------------------------
+    # Final summary
+    # -----------------------------------------------------
+
     print("=" * 70)
     print("REGRESSION SUMMARY")
     print("=" * 70)
+
+    print(f"Test files executed: {len(tests_to_run)}")
+    print(f"Expected test baseline: {expected_baseline}")
 
     if failed_tests:
         print("RESULT: FAILED")
@@ -88,14 +133,24 @@ def main():
 
     if run_live:
         print("All local and live regression suites passed.")
-        print("Expected baseline: 151/151 tests.")
+        print(
+            f"Expected baseline: "
+            f"{EXPECTED_FULL_TESTS}/{EXPECTED_FULL_TESTS} tests."
+        )
     else:
         print("All local regression suites passed.")
-        print("Expected baseline: 144/144 tests.")
+        print(
+            f"Expected baseline: "
+            f"{EXPECTED_LOCAL_TESTS}/{EXPECTED_LOCAL_TESTS} tests."
+        )
         print()
         print("Live OpenAI tests were not run.")
         print("Run: python run_regression.py --live")
 
+
+# =========================================================
+# ENTRY POINT
+# =========================================================
 
 if __name__ == "__main__":
     main()

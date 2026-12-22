@@ -219,8 +219,23 @@ Use this view for:
 9. vw_store_performance
 ==================================================
 
+==================================================
+9. vw_store_performance
+==================================================
+
 Purpose:
-Sales and profitability summarized by physical store.
+Sales and profitability summarized by store.
+The view includes an Online aggregate row with StoreKey = 0.
+
+IMPORTANT BUSINESS RULE:
+- StoreKey = 0 represents Online sales, NOT a physical store.
+- For questions asking about physical stores, individual stores,
+  or the highest/lowest-performing store, ALWAYS exclude
+  StoreKey = 0 using:
+
+  WHERE StoreKey <> 0
+
+- Do not describe the Online aggregate as a physical store.
 
 Columns:
 - StoreKey
@@ -236,11 +251,11 @@ Columns:
 - Gross_Margin_Pct
 
 Use this view for:
-- Best-performing stores
-- Store revenue
-- Store profit
-- Store margin
-- Store-level comparisons
+- Physical store revenue
+- Physical store profit
+- Physical store margin
+- Best/worst physical store
+- Physical store comparisons
 
 
 ==================================================
