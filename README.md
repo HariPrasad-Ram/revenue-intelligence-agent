@@ -191,6 +191,3 @@ These controls are defense in depth, not a formal security guarantee or independ
 | `insight_generator.py` | Deterministic ranking and LLM-based insights |
 | `run_regression2.py` | Current regression runner |
 
-## Resume positioning
-
-A defensible summary is: “Built a Python-based natural-language revenue analytics agent with schema-grounded SQL generation, SQLGlot AST validation, restricted MySQL execution and deterministic business insight formatting; final regression run passed eight suites against a 170-case expected baseline, including live OpenAI tests.”
